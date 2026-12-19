@@ -13,9 +13,18 @@ import select
 import signal
 import socket
 import struct
+import subprocess
+import sys
 import termios
 import time
 from typing import Callable
+
+_PTY_TRAMPOLINE = (
+    "import fcntl, os, sys, termios\n"
+    "os.setsid()\n"
+    "fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
+    "os.execvpe(sys.argv[1], sys.argv[1:], os.environ)\n"
+)
 
 WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 OP_CONT = 0x0
@@ -146,26 +155,21 @@ def stream_pty_websocket(
     sock.settimeout(None)
     master_fd, slave_fd = pty.openpty()
     set_pty_size(master_fd, 80, 24)
-    pid = os.fork()
-    if pid == 0:
-        try:
-            os.setsid()
-            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
-            os.dup2(slave_fd, 0)
-            os.dup2(slave_fd, 1)
-            os.dup2(slave_fd, 2)
-            os.close(master_fd)
-            os.close(slave_fd)
-            os.execvpe(argv[0], argv, env)
-        except Exception:
-            os._exit(127)
-        return
-
+    # Use a subprocess trampoline instead of os.fork() so Python 3.14 threaded
+    # servers never trigger fork warnings/deadlocks while keeping TIOCSCTTY intact.
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _PTY_TRAMPOLINE, *argv],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        env=env,
+        close_fds=True,
+    )
     os.close(slave_fd)
     try:
         while True:
             rlist, _, _ = select.select([sock, master_fd], [], [], 0.25)
-            if os.waitpid(pid, os.WNOHANG)[0] == pid:
+            if proc.poll() is not None:
                 # Drain any final PTY bytes before closing WS.
                 while True:
                     rr, _, _ = select.select([master_fd], [], [], 0.05)
@@ -228,23 +232,25 @@ def stream_pty_websocket(
             os.close(master_fd)
         except OSError:
             pass
-        try:
-            os.kill(pid, signal.SIGHUP)
-        except OSError:
-            pass
-        for _ in range(10):
+        if proc.poll() is None:
             try:
-                wp, _ = os.waitpid(pid, os.WNOHANG)
-                if wp == pid:
-                    break
-            except ChildProcessError:
-                break
-            time.sleep(0.05)
+                os.killpg(proc.pid, signal.SIGHUP)
+            except OSError:
+                try:
+                    os.kill(proc.pid, signal.SIGHUP)
+                except OSError:
+                    pass
         try:
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-        except OSError:
-            pass
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
         if on_close:
             try:
                 on_close()
