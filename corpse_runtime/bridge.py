@@ -357,8 +357,8 @@ def create_handler(expected_token: str, require_auth: bool = True, term_dir: Pat
                 self._send_json({"ok": True, "sessions": list_tmux_sessions()})
                 return
             if path == "/api/sessions/log":
-                sess = (query.get("session") or [""])[0]
-                lines = max(10, min(500, int((query.get("lines") or ["120"])[0] or "120")))
+                sess = (query.get("session") or query.get("name") or [""])[0]
+                lines = max(10, min(1000, int((query.get("lines") or ["120"])[0] or "120")))
                 if not SAFE_NAME_RE.match(sess):
                     self._send_json({"ok": False, "error": "Invalid session"}, HTTPStatus.BAD_REQUEST)
                     return
@@ -397,7 +397,7 @@ def create_handler(expected_token: str, require_auth: bool = True, term_dir: Pat
             path = urllib.parse.urlparse(self.path).path
 
             if path == "/api/sessions/new":
-                kind = str(body.get("kind") or "shell").lower()
+                kind = str(body.get("kind") or "shell").lower().replace("_", "-")
                 if kind == "local-ai":
                     model_path = body.get("modelPath")
                     ok_rt, note = _start_hermes_runtime(str(model_path) if model_path else None)
@@ -438,7 +438,7 @@ def create_handler(expected_token: str, require_auth: bool = True, term_dir: Pat
                 return
 
             if path == "/api/sessions/send":
-                sess = str(body.get("session") or "")
+                sess = str(body.get("session") or body.get("name") or "")
                 if not SAFE_NAME_RE.match(sess):
                     self._send_json({"ok": False, "error": "Invalid session"}, HTTPStatus.BAD_REQUEST)
                     return
@@ -462,7 +462,7 @@ def create_handler(expected_token: str, require_auth: bool = True, term_dir: Pat
                 return
 
             if path == "/api/sessions/kill":
-                name = str(body.get("name") or "")
+                name = str(body.get("name") or body.get("session") or "")
                 if not SAFE_NAME_RE.match(name):
                     self._send_json({"ok": False, "error": "Invalid session"}, HTTPStatus.BAD_REQUEST)
                     return

@@ -168,6 +168,35 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(obj["endpointUrl"], HERMES_URL)
         m_start.assert_called_once_with("/models/Qwen3.5-4B-Q4_0.gguf")
 
+    def test_underscore_and_name_aliases_compat(self) -> None:
+        with (
+            mock.patch("corpse_runtime.bridge._start_hermes_runtime", return_value=(True, "started")),
+            mock.patch("corpse_runtime.bridge._ensure_tmux_session", return_value=(True, "ai-test")),
+            mock.patch("corpse_runtime.bridge._run_tmux") as m_tmux,
+        ):
+            m_tmux.return_value = mock.Mock(returncode=0, stdout="ok\n", stderr="")
+            with self._req(
+                "/api/sessions/new",
+                method="POST",
+                headers={"X-Corpse-Token": self.token},
+                body={"kind": "local_ai", "modelPath": "/models/Qwen3.5-4B-Q4_0.gguf"},
+            ) as resp:
+                obj = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(obj["ok"])
+            self.assertEqual(obj["endpointUrl"], HERMES_URL)
+            with self._req(
+                "/api/sessions/send",
+                method="POST",
+                headers={"X-Corpse-Token": self.token},
+                body={"name": "ai-test", "text": "echo hi", "enter": True},
+            ) as resp:
+                self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+            with self._req(
+                "/api/sessions/log?name=ai-test&lines=40",
+                headers={"X-Corpse-Token": self.token},
+            ) as resp:
+                self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+
     def test_ws_frame_helpers_and_accept_key(self) -> None:
         # RFC 6455 §1.3 test vector
         self.assertEqual(
