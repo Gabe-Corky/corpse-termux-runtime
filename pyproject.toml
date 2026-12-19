@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "corpse-termux-runtime"
+version = "0.1.0"
+description = "Pure-Python stdlib Termux companion runtime (tmux hypervisor, RFC-6455 WebSocket PTY, agnostic CLI discovery, Hermes-only local AI bridge) for Noumenous-CORPSE."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = []
+
+[project.scripts]
+corpse-runtime = "corpse_runtime.ctl:main"
+corpse-bridge = "corpse_runtime.bridge:main"
+
+[tool.setuptools.packages.find]
+include = ["corpse_runtime*"]

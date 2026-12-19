@@ -1,0 +1,7 @@
+"""CORPSE Termux companion runtime package (pure Python stdlib)."""
+
+PROTOCOL_VERSION = 1
+DEFAULT_BRIDGE_PORT = 8000
+DEFAULT_HERMES_PORT = 8642
+DEFAULT_INTERNAL_LLAMA_PORT = 8080
+DEFAULT_TMUX_SOCKET = "corpse"

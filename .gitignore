@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.env
+*.token
+*.log
+*.pid
+*.tar.gz
+.DS_Store

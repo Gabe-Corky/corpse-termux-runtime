@@ -1,0 +1,215 @@
+"""Control CLI (`corpse-runtime`): start, stop, status, doctor, pair, backup, restore."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from . import DEFAULT_BRIDGE_PORT, DEFAULT_HERMES_PORT, DEFAULT_TMUX_SOCKET, PROTOCOL_VERSION
+from .bridge import RUN_DIR, TOKEN_FILE, _allow_external_apps_enabled, _probe_http, ensure_token, list_tmux_sessions
+from .catalog import CORPSE_DIR, HOME, discover_clis, discover_models, resolve_bin
+
+BRIDGE_PID_FILE = RUN_DIR / "runtime_bridge.pid"
+BRIDGE_LOG_FILE = CORPSE_DIR / "logs" / "runtime_bridge.log"
+HERMES_ENV_FILE = HOME / ".hermes" / ".env"
+
+
+def _read_hermes_key() -> str:
+    if not HERMES_ENV_FILE.is_file():
+        return ""
+    for ln in HERMES_ENV_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if ln.startswith("API_SERVER_KEY="):
+            return ln.split("=", 1)[1].strip()
+    return ""
+
+
+def _bridge_up(port: int = DEFAULT_BRIDGE_PORT) -> bool:
+    return _probe_http(f"http://127.0.0.1:{port}/api/system/health", timeout=0.8)
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    BRIDGE_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    ensure_token()
+    if _bridge_up(args.port):
+        print(f"[corpse-runtime] bridge already online at http://127.0.0.1:{args.port}")
+        return 0
+    cmd = [sys.executable, "-m", "corpse_runtime.bridge"]
+    env = os.environ.copy()
+    env["CORPSE_BRIDGE_PORT"] = str(args.port)
+    if args.daemon:
+        with open(BRIDGE_LOG_FILE, "a", encoding="utf-8") as lf:
+            proc = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+        BRIDGE_PID_FILE.write_text(str(proc.pid), encoding="utf-8")
+        for _ in range(40):
+            if _bridge_up(args.port):
+                print(f"[corpse-runtime] bridge ready at http://127.0.0.1:{args.port} (protocol={PROTOCOL_VERSION})")
+                return 0
+            if proc.poll() is not None:
+                print(f"[corpse-runtime] bridge exited ({proc.returncode}); check {BRIDGE_LOG_FILE}", file=sys.stderr)
+                return 1
+            time.sleep(0.15)
+        print("[corpse-runtime] timed out waiting for bridge", file=sys.stderr)
+        return 1
+    os.execvpe(sys.executable, cmd, env)
+    return 0
+
+
+def cmd_stop() -> int:
+    if BRIDGE_PID_FILE.is_file():
+        try:
+            pid = int(BRIDGE_PID_FILE.read_text(encoding="utf-8").strip())
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(20):
+                try:
+                    os.kill(pid, 0)
+                    time.sleep(0.1)
+                except ProcessLookupError:
+                    break
+        except Exception:
+            pass
+        BRIDGE_PID_FILE.unlink(missing_ok=True)
+    print("[corpse-runtime] bridge stopped")
+    return 0
+
+
+def cmd_doctor() -> int:
+    clis = discover_clis()
+    primary = [c["id"] for c in clis if c["primary"]]
+    overflow = [c["id"] for c in clis if not c["primary"]]
+    models = discover_models()
+    tok_mode = oct(TOKEN_FILE.stat().st_mode & 0o777) if TOKEN_FILE.is_file() else "missing"
+    checks = [
+        ("python3 >= 3.11", sys.version_info >= (3, 11), f"{sys.version_info.major}.{sys.version_info.minor}"),
+        ("tmux installed", bool(resolve_bin("tmux")), resolve_bin("tmux") or "pkg install tmux"),
+        ("curl installed", bool(resolve_bin("curl")), resolve_bin("curl") or "pkg install curl"),
+        ("allow-external-apps=true", _allow_external_apps_enabled(), "~/.termux/termux.properties"),
+        ("bridge.token (0600)", tok_mode == "0o600", tok_mode),
+        ("hermes installed", bool(resolve_bin("hermes")), resolve_bin("hermes") or "missing"),
+        ("hermes :8642/v1", _probe_http(f"http://127.0.0.1:{DEFAULT_HERMES_PORT}/health", 0.5), "offline (lazy-started on demand)"),
+        ("local GGUF models", len(models) > 0, ", ".join(m["name"] for m in models[:3]) or "none found"),
+    ]
+    failed = 0
+    print(f"CORPSE Termux Runtime Doctor (protocol={PROTOCOL_VERSION}, tmux_socket={DEFAULT_TMUX_SOCKET})")
+    for label, ok, note in checks:
+        mark = "OK  " if ok else "WARN"
+        if label in ("python3 >= 3.11", "tmux installed", "curl installed") and not ok:
+            mark = "FAIL"
+            failed += 1
+        print(f"  [{mark}] {label:<28} {note}")
+    print(f"  [INFO] primary CLIs:  {', '.join(primary) or 'none'}")
+    print(f"  [INFO] overflow CLIs: {', '.join(overflow) or 'none'}")
+    return 1 if failed else 0
+
+
+def cmd_pair(args: argparse.Namespace) -> int:
+    """Sends a one-time corpse://pair deep link to Noumenous-CORPSE without printing secret values."""
+    bridge_token = ensure_token()
+    hermes_key = _read_hermes_key()
+    params = {"bridge_token": bridge_token, "protocol": str(PROTOCOL_VERSION)}
+    if hermes_key:
+        params["hermes_key"] = hermes_key
+    uri = "corpse://pair?" + urllib.parse.urlencode(params)
+    if args.dry_run:
+        print(f"[corpse-runtime] pair URI ready (bridge_token=set, hermes_key={'set' if hermes_key else 'missing'})")
+        return 0
+    am = resolve_bin("am") or "/system/bin/am"
+    if Path(am).exists():
+        res = subprocess.run(
+            [am, "start", "-a", "android.intent.action.VIEW", "-d", uri, "com.noumenous.corpse"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if res.returncode == 0:
+            print("[corpse-runtime] pairing deep link dispatched to com.noumenous.corpse (secrets hidden)")
+            return 0
+    opener = resolve_bin("termux-open-url")
+    if opener:
+        subprocess.run([opener, uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print("[corpse-runtime] pairing deep link sent via termux-open-url (secrets hidden)")
+        return 0
+    print("[corpse-runtime] could not launch deep link automatically (ensure Noumenous-CORPSE is installed)", file=sys.stderr)
+    return 1
+
+
+def cmd_backup(out_path: str) -> int:
+    dest = Path(out_path).expanduser()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    targets = [CORPSE_DIR / "run", CORPSE_DIR / "bin", HOME / ".hermes" / "config.yaml", HOME / ".hermes" / "memories"]
+    with tarfile.open(dest, "w:gz") as tf:
+        for t in targets:
+            if t.exists():
+                tf.add(t, arcname=str(t.relative_to(HOME)))
+    print(f"[corpse-runtime] backup written: {dest} (excludes GGUF weights and .env secrets)")
+    return 0
+
+
+def cmd_restore(in_path: str) -> int:
+    src = Path(in_path).expanduser()
+    if not src.is_file():
+        print(f"[corpse-runtime] archive not found: {src}", file=sys.stderr)
+        return 1
+    with tarfile.open(src, "r:gz") as tf:
+        for member in tf.getmembers():
+            parts = member.name.split("/")
+            if member.name.startswith("/") or ".." in parts or member.issym() or member.islnk() or not (member.isfile() or member.isdir()):
+                print(f"[corpse-runtime] refused unsafe archive path: {member.name}", file=sys.stderr)
+                return 1
+        tf.extractall(HOME)
+    print(f"[corpse-runtime] restored from {src}")
+    return 0
+
+
+def cmd_status() -> int:
+    up = _bridge_up()
+    sessions = list_tmux_sessions()
+    print(f"bridge: {'online' if up else 'offline'} (http://127.0.0.1:{DEFAULT_BRIDGE_PORT}, protocol={PROTOCOL_VERSION})")
+    print(f"hermes: {'online' if _probe_http(f'http://127.0.0.1:{DEFAULT_HERMES_PORT}/health', 0.5) else 'offline'} (http://127.0.0.1:{DEFAULT_HERMES_PORT}/v1)")
+    print(f"tmux:   {len(sessions)} session(s) on socket '{DEFAULT_TMUX_SOCKET}'")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="corpse-runtime", description="CORPSE Termux companion runtime")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_start = sub.add_parser("start", help="Start loopback bridge + WebSocket PTY server")
+    p_start.add_argument("--daemon", action="store_true")
+    p_start.add_argument("--port", type=int, default=DEFAULT_BRIDGE_PORT)
+    sub.add_parser("stop", help="Stop loopback bridge")
+    sub.add_parser("status", help="Show bridge, Hermes, and tmux status")
+    sub.add_parser("doctor", help="Check packages, permissions, models, and CLIs")
+    p_pair = sub.add_parser("pair", help="Send one-time pairing deep link to Noumenous-CORPSE")
+    p_pair.add_argument("--dry-run", action="store_true")
+    p_bk = sub.add_parser("backup", help="Backup CORPSE/Hermes config without GGUF weights or .env")
+    p_bk.add_argument("path")
+    p_rs = sub.add_parser("restore", help="Safely restore backup archive into $HOME")
+    p_rs.add_argument("path")
+    args = parser.parse_args()
+    if args.cmd == "start":
+        return cmd_start(args)
+    if args.cmd == "stop":
+        return cmd_stop()
+    if args.cmd == "status":
+        return cmd_status()
+    if args.cmd == "doctor":
+        return cmd_doctor()
+    if args.cmd == "pair":
+        return cmd_pair(args)
+    if args.cmd == "backup":
+        return cmd_backup(args.path)
+    if args.cmd == "restore":
+        return cmd_restore(args.path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,112 @@
+{
+  "name": "corpse-termux-runtime",
+  "protocol_version": 1,
+  "channel": "dev",
+  "description": "Play-friendly Termux companion runtime for Noumenous-CORPSE (com.noumenous.corpse): tmux hypervisor, RFC-6455 WebSocket PTY bridge, Hermes-only local AI orchestration, agnostic CLI auto-detection, and pairing handshake.",
+  "ports": {
+    "bridge": 8000,
+    "hermes_api": 8642,
+    "internal_llama_server": 8080
+  },
+  "local_ai_policy": {
+    "sole_endpoint": "http://127.0.0.1:8642/v1",
+    "backing_server_internal_only": true,
+    "default_model": "Qwen3.5-4B-Q4_0.gguf",
+    "default_model_repo": "unsloth/Qwen3.5-4B-GGUF",
+    "default_model_sha256": "298fcb5fe7a77ccc79745ae24751560c5ac56874caff4bb39b1f2055bd72b8bb",
+    "default_model_bytes": 2583221408,
+    "kv_cache_k": "q8_0",
+    "kv_cache_v": "q8_0",
+    "context_envelopes": {
+      "low": { "windows": 2, "max_tokens": 32768 },
+      "med": { "windows": 3, "max_tokens": 49152 },
+      "high": { "windows": 4, "max_tokens": 65536 }
+    }
+  },
+  "termux_packages": {
+    "required": [
+      { "name": "python", "min_version": "3.11" },
+      { "name": "tmux", "min_version": "3.3" },
+      { "name": "curl", "min_version": "8.0" },
+      { "name": "git", "min_version": "2.40" }
+    ],
+    "optional": [
+      { "name": "jq", "purpose": "JSON inspection" },
+      { "name": "termux-api", "purpose": "wake-lock & notifications" }
+    ]
+  },
+  "backend_profiles": {
+    "htp0-v79": {
+      "soc": "Snapdragon 8 Elite (SM8750)",
+      "device": "HTP0",
+      "kv_k": "q8_0",
+      "kv_v": "q8_0",
+      "notes": "Requires llama-snapdragon build with libggml-hexagon.so + libggml-htp-v79.so"
+    },
+    "vulkan": {
+      "soc": "Adreno / Turnip Vulkan GPUs",
+      "device": "Vulkan0",
+      "kv_k": "q8_0",
+      "kv_v": "q4_0",
+      "notes": "Fallback when HTP0 is unavailable"
+    },
+    "cpu": {
+      "soc": "Universal ARM64 Android",
+      "device": "none",
+      "kv_k": "q8_0",
+      "kv_v": "q8_0",
+      "notes": "Universal fallback"
+    }
+  },
+  "terminal_assets": {
+    "license": "MIT",
+    "packages": [
+      {
+        "name": "@xterm/xterm",
+        "version": "6.0.0",
+        "files": {
+          "xterm.js": {
+            "path": "lib/xterm.js",
+            "sha256": "14903579ff54664cd72f8e8699e6961a6272c21863ec1c3b118cdc8af5d4a972",
+            "url": "https://cdn.jsdelivr.net/npm/@xterm/xterm@6.0.0/lib/xterm.js"
+          },
+          "xterm.css": {
+            "path": "css/xterm.css",
+            "sha256": "854a7c0fb70e8b1a083c16797ab827299fb18744f5ad34f227b48337e33293c6",
+            "url": "https://cdn.jsdelivr.net/npm/@xterm/xterm@6.0.0/css/xterm.css"
+          }
+        }
+      },
+      {
+        "name": "@xterm/addon-fit",
+        "version": "0.11.0",
+        "files": {
+          "addon-fit.js": {
+            "path": "lib/addon-fit.js",
+            "sha256": "ba3ea256ce0620a0992a197d6c9baea64823fc93d8da07a9e366ca9943c18527",
+            "url": "https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.11.0/lib/addon-fit.js"
+          }
+        }
+      }
+    ]
+  },
+  "cli_discovery": {
+    "primary_proven": ["corpse", "gemini", "agy"],
+    "overflow_known": ["gem-art", "google-artemis", "artemis", "getartemis", "hermes", "claude", "codex", "aider", "opencode", "bash"],
+    "auto_detect_rules": {
+      "never_overwrite_external_files": true,
+      "scan_dirs": [
+        "$HOME/.corpse/bin",
+        "$HOME/.local/bin",
+        "$PREFIX/bin"
+      ],
+      "exclude_system_utilities": true
+    }
+  },
+  "pairing": {
+    "scheme": "corpse://pair",
+    "bridge_token_file": "$HOME/.corpse/run/bridge.token",
+    "hermes_env_file": "$HOME/.hermes/.env",
+    "file_mode": "0600"
+  }
+}
