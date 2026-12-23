@@ -36,8 +36,10 @@ TERM_ASSET_DIR = CORPSE_DIR / "terminal"
 TMUX_SOCKET = os.environ.get("CORPSE_TMUX_SOCKET", DEFAULT_TMUX_SOCKET)
 BRIDGE_HOST = "127.0.0.1"
 BRIDGE_PORT = int(os.environ.get("CORPSE_BRIDGE_PORT", str(DEFAULT_BRIDGE_PORT)))
+DEFAULT_BROKER_PORT = int(os.environ.get("CORPSE_BROKER_PORT", "18085"))
 HERMES_URL = f"http://127.0.0.1:{DEFAULT_HERMES_PORT}/v1"
 INTERNAL_LLAMA_URL = f"http://127.0.0.1:{DEFAULT_INTERNAL_LLAMA_PORT}/v1"
+BROKER_URL = os.environ.get("CORPSE_BROKER_URL", f"http://127.0.0.1:{DEFAULT_BROKER_PORT}").rstrip("/")
 MAX_BODY_BYTES = 1_048_576
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
 ALLOWED_SPECIAL_KEYS = {"Enter", "Escape", "Tab", "BSpace", "C-c", "C-d", "C-z", "Up", "Down", "Left", "Right"}
@@ -189,6 +191,54 @@ def _stop_hermes_runtime() -> tuple[bool, str]:
     return True, "stopped"
 
 
+def _wake_cluster_node(node: str, model_spec: str | None = None) -> tuple[bool, dict[str, Any]]:
+    """Wakes a narrow locus specialist node for Wake-Check-Sleep without exposing raw :8080."""
+    norm = (node or "").strip().lower()
+    if norm in ("1", "s25u", "s25u-primary-cli", "local", "phone"):
+        ok, note = _start_hermes_runtime(model_spec)
+        return ok, {
+            "node": "s25u-primary-cli",
+            "status": "awake" if ok else "unavailable",
+            "endpointUrl": HERMES_URL,
+            "note": note,
+        }
+    if norm in ("3", "zfold5", "zfold5-tertiary-worker"):
+        # Z Fold 5 specialist is reached over forwarded loopback :18082 (internal backend)
+        online = _probe_http("http://127.0.0.1:18082/health", timeout=1.0)
+        if not online:
+            ctl = HOME / ".corpse" / "bin" / "corpse-cluster-connect"
+            if ctl.is_file():
+                subprocess.run([str(ctl)], env=build_env(), capture_output=True, text=True, timeout=15)
+                online = _probe_http("http://127.0.0.1:18082/health", timeout=1.0)
+        return online, {
+            "node": "zfold5-tertiary-worker",
+            "status": "awake" if online else "offline",
+            "endpointUrl": "http://127.0.0.1:18082",
+            "note": "HTP0 narrow specialist ready" if online else "Z Fold 5 specialist offline",
+        }
+    if norm in ("2", "pc", "win-pc-hub"):
+        online = _probe_http("http://127.0.0.1:18642/health", timeout=1.0)
+        return online, {
+            "node": "win-pc-hub",
+            "status": "awake" if online else "offline",
+            "endpointUrl": "http://127.0.0.1:18642/v1",
+            "note": "PC Hermes :18642 ready" if online else "PC Hermes :18642 offline",
+        }
+    return False, {"node": norm, "status": "unknown", "note": f"unknown cluster node '{node}'"}
+
+
+def _sleep_cluster_node(node: str) -> tuple[bool, dict[str, Any]]:
+    """Releases specialist runtime / puts local node back to sleep."""
+    norm = (node or "").strip().lower()
+    if norm in ("1", "s25u", "s25u-primary-cli", "local", "phone"):
+        ok, note = _stop_hermes_runtime()
+        return ok, {"node": "s25u-primary-cli", "status": "sleeping" if ok else "error", "note": note}
+    if norm in ("2", "pc", "win-pc-hub", "3", "zfold5", "zfold5-tertiary-worker"):
+        # Remote nodes retain control-plane ownership; release local slot bookkeeping cleanly.
+        return True, {"node": norm, "status": "sleeping", "note": "released specialist slot"}
+    return False, {"node": norm, "status": "unknown", "note": f"unknown cluster node '{node}'"}
+
+
 def create_handler(expected_token: str, require_auth: bool = True, term_dir: Path = TERM_ASSET_DIR):
     class CorpseBridgeHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -313,6 +363,8 @@ def create_handler(expected_token: str, require_auth: bool = True, term_dir: Pat
                     "hermesUrl": HERMES_URL,
                     "llamaServerOnline": _probe_http(f"http://127.0.0.1:{DEFAULT_INTERNAL_LLAMA_PORT}/health", 0.5),
                     "llamaServerUrl": INTERNAL_LLAMA_URL,
+                    "brokerOnline": _probe_http(f"{BROKER_URL}/health", 0.5),
+                    "brokerUrl": BROKER_URL,
                     "sessionsCount": len(sessions),
                     "authRequired": require_auth,
                 })
@@ -480,6 +532,29 @@ def create_handler(expected_token: str, require_auth: bool = True, term_dir: Pat
             if path == "/api/system/stop-runtime":
                 ok_s, note = _stop_hermes_runtime()
                 self._send_json({"ok": ok_s, "note": note})
+                return
+
+            if path == "/api/system/node-wake":
+                node = str(body.get("node") or "s25u").strip()
+                if not SAFE_NAME_RE.match(node):
+                    self._send_json({"ok": False, "error": "Invalid node identifier"}, HTTPStatus.BAD_REQUEST)
+                    return
+                t0 = time.monotonic()
+                model_path = body.get("modelPath")
+                ok_w, info = _wake_cluster_node(node, str(model_path) if model_path else None)
+                wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                self._send_json({"ok": ok_w, "wallMs": wall_ms, **info}, 200 if ok_w else 503)
+                return
+
+            if path == "/api/system/node-sleep":
+                node = str(body.get("node") or "s25u").strip()
+                if not SAFE_NAME_RE.match(node):
+                    self._send_json({"ok": False, "error": "Invalid node identifier"}, HTTPStatus.BAD_REQUEST)
+                    return
+                t0 = time.monotonic()
+                ok_s, info = _sleep_cluster_node(node)
+                wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                self._send_json({"ok": ok_s, "wallMs": wall_ms, **info}, 200 if ok_s else 400)
                 return
 
             self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)

@@ -20,7 +20,14 @@ from pathlib import Path
 from unittest import mock
 
 from corpse_runtime import DEFAULT_HERMES_PORT, PROTOCOL_VERSION
-from corpse_runtime.bridge import HERMES_URL, create_handler
+from corpse_runtime.bridge import BROKER_URL, HERMES_URL, create_handler
+from corpse_runtime.broker_proxy import (
+    OP_ROOM_JOIN,
+    TOPIC_ROOM,
+    BrokerConnector,
+    enforce_hermes_only_url,
+    sign_broker_headers,
+)
 from corpse_runtime.catalog import discover_clis
 from corpse_runtime.ctl import cmd_restore
 from corpse_runtime.ws_pty import (
@@ -294,6 +301,133 @@ class RuntimeTests(unittest.TestCase):
                 ti.linkname = "/etc/passwd"
                 tf.addfile(ti)
             self.assertEqual(cmd_restore(str(arc2)), 1)
+
+    def test_health_reports_broker_online_and_url(self) -> None:
+        with mock.patch("corpse_runtime.bridge._probe_http", side_effect=lambda url, _t=0.5: ":18085" in url):
+            with self._req("/api/system/health") as resp:
+                obj = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(obj["brokerOnline"])
+        self.assertEqual(obj["brokerUrl"], BROKER_URL)
+
+    def test_node_wake_and_sleep_endpoints_require_auth_and_delegate(self) -> None:
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._req("/api/system/node-wake", method="POST", body={"node": "s25u"})
+        self.assertEqual(ctx.exception.code, 401)
+        ctx.exception.close()
+
+        with mock.patch(
+            "corpse_runtime.bridge._wake_cluster_node",
+            return_value=(True, {"node": "zfold5-tertiary-worker", "status": "awake", "endpointUrl": "http://127.0.0.1:18082"}),
+        ) as m_wake:
+            with self._req(
+                "/api/system/node-wake",
+                method="POST",
+                headers={"X-Corpse-Token": self.token},
+                body={"node": "zfold5"},
+            ) as resp:
+                obj = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(obj["ok"])
+        self.assertEqual(obj["status"], "awake")
+        m_wake.assert_called_once_with("zfold5", None)
+
+        with mock.patch(
+            "corpse_runtime.bridge._sleep_cluster_node",
+            return_value=(True, {"node": "zfold5", "status": "sleeping"}),
+        ) as m_sleep:
+            with self._req(
+                "/api/system/node-sleep",
+                method="POST",
+                headers={"X-Corpse-Token": self.token},
+                body={"node": "zfold5"},
+            ) as resp:
+                obj = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(obj["ok"])
+        self.assertEqual(obj["status"], "sleeping")
+        m_sleep.assert_called_once_with("zfold5")
+
+    def test_broker_proxy_hmac_signing_and_hermes_enforcement(self) -> None:
+        self.assertEqual(enforce_hermes_only_url("http://127.0.0.1:8080/v1"), HERMES_URL)
+        self.assertEqual(enforce_hermes_only_url("http://localhost:8080"), HERMES_URL)
+        self.assertEqual(enforce_hermes_only_url("http://127.0.0.1:8642/v1"), "http://127.0.0.1:8642/v1")
+
+        # Spin up a tiny mock broker verifying HMAC-SHA256 headers and room messages
+        broker_secret = b"0123456789abcdef0123456789abcdef"
+        received: list[tuple[str, dict]] = []
+
+        from http.server import BaseHTTPRequestHandler
+        import hashlib
+        import hmac as py_hmac
+
+        class MockBrokerHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *a):
+                return
+
+            def _verify(self, body: bytes) -> bool:
+                ts = self.headers.get("X-Corpse-Ts", "")
+                sig = self.headers.get("X-Corpse-Sig", "")
+                mac = py_hmac.new(broker_secret, digestmod=hashlib.sha256)
+                mac.update(f"{ts}\n{self.command}\n{self.path.split('?')[0]}\n".encode("utf-8") + body)
+                return py_hmac.compare_digest(sig, mac.hexdigest())
+
+            def do_GET(self):
+                if self.path == "/health":
+                    out = json.dumps({"status": "ok", "schema_sha256_prefix": "deadbeef12345678"}).encode()
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(out)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length") or "0")
+                body = self.rfile.read(ln)
+                if not self._verify(body):
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                obj = json.loads(body.decode("utf-8"))
+                received.append((self.path, obj))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"seq": len(received), **obj}).encode())
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockBrokerHandler)
+        srv.daemon_threads = True
+        bport = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = BrokerConnector(broker_url=f"http://127.0.0.1:{bport}", token=broker_secret)
+            with mock.patch("corpse_runtime.broker_proxy._probe_http", return_value=True), mock.patch(
+                "corpse_runtime.broker_proxy.discover_clis",
+                return_value=[
+                    {"id": "agy", "label": "Antigravity CLI", "command": "agy"},
+                    {"id": "gemini", "label": "Gemini CLI", "command": "gemini"},
+                    {"id": "corpse", "label": "CORPSE CLI", "command": "corpse"},
+                    {"id": "rea", "label": "REA CLI", "command": "rea"},
+                ],
+            ):
+                regs = conn.register_local_participants(room_id="northstar")
+            self.assertEqual(len(regs), 5)  # hermes + 4 CLIs
+            self.assertTrue(all(r["status"] == 200 for r in regs))
+            self.assertEqual(received[0][0], "/v1/pub")
+            self.assertEqual(received[0][1]["topic_id"], TOPIC_ROOM)
+            self.assertEqual(received[0][1]["opcode"], OP_ROOM_JOIN)
+
+            code, posted = conn.post_room_message(
+                room_id="northstar",
+                participant_id="cli:agy@s25u",
+                text_utf8="Verified staging artifact",
+                intent_tag="verify",
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(received[-1][0], "/v1/rooms/northstar/messages")
+            self.assertEqual(posted["participant_id"], "cli:agy@s25u")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2)
 
 
 if __name__ == "__main__":
