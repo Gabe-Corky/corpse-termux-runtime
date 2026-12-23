@@ -86,10 +86,37 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(PROTOCOL_VERSION, 1)
         with self._req("/api/system/health") as resp:
             self.assertEqual(resp.status, 200)
-            obj = json.loads(resp.read().decode("utf-8"))
+            raw = resp.read().decode("utf-8")
+            obj = json.loads(raw)
         self.assertTrue(obj["ok"])
         self.assertEqual(obj["protocolVersion"], 1)
         self.assertEqual(obj["hermesUrl"], f"http://127.0.0.1:{DEFAULT_HERMES_PORT}/v1")
+        self.assertIsInstance(obj["llamaServerOnline"], bool)
+        self.assertNotIn("llamaServerUrl", obj)
+        self.assertNotIn(":8080", raw)
+
+    def test_start_hermes_runtime_restarts_when_internal_llama_dead(self) -> None:
+        from corpse_runtime.bridge import _start_hermes_runtime
+
+        with (
+            mock.patch("corpse_runtime.bridge._probe_http", side_effect=[True, True]),
+            mock.patch("corpse_runtime.bridge.subprocess.run") as m_run,
+        ):
+            ok, msg = _start_hermes_runtime()
+            self.assertTrue(ok)
+            self.assertEqual(msg, "already online")
+            m_run.assert_not_called()
+
+        with (
+            mock.patch("corpse_runtime.bridge._probe_http", side_effect=[True, False]),
+            mock.patch("corpse_runtime.bridge.resolve_bin", return_value="/usr/bin/corpse"),
+            mock.patch("corpse_runtime.bridge.subprocess.run", return_value=mock.Mock(returncode=0, stdout="ok", stderr="")) as m_run,
+        ):
+            ok, msg = _start_hermes_runtime("/models/Qwen3.5-4B-Q4_0.gguf")
+            self.assertTrue(ok)
+            self.assertEqual(msg, "restarted_backing_llama")
+            m_run.assert_called_once()
+            self.assertEqual(m_run.call_args[0][0], ["/usr/bin/corpse", "api", "/models/Qwen3.5-4B-Q4_0.gguf", "--daemon"])
 
     def test_auth_required_401(self) -> None:
         with self.assertRaises(urllib.error.HTTPError) as ctx:

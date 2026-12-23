@@ -168,7 +168,9 @@ def _is_loopback_origin(origin: str) -> bool:
 
 def _start_hermes_runtime(model_spec: str | None = None) -> tuple[bool, str]:
     """Starts Hermes Agent (:8642/v1) via unified lowercase `corpse api --daemon` (backing :8080 internal only)."""
-    if _probe_http(f"http://127.0.0.1:{DEFAULT_HERMES_PORT}/health", timeout=1.0):
+    hermes_ok = _probe_http(f"http://127.0.0.1:{DEFAULT_HERMES_PORT}/health", timeout=1.0)
+    llama_ok = _probe_http(f"http://127.0.0.1:{DEFAULT_INTERNAL_LLAMA_PORT}/health", timeout=1.0)
+    if hermes_ok and llama_ok:
         return True, "already online"
     corpse_bin = resolve_bin("corpse")
     if not corpse_bin:
@@ -180,7 +182,7 @@ def _start_hermes_runtime(model_spec: str | None = None) -> tuple[bool, str]:
     res = subprocess.run(cmd, env=build_env(), capture_output=True, text=True, timeout=60)
     if res.returncode != 0:
         return False, (res.stderr or res.stdout or "failed to start Hermes Agent").strip()[-400:]
-    return True, "started"
+    return True, ("restarted_backing_llama" if hermes_ok and not llama_ok else "started")
 
 
 def _stop_hermes_runtime() -> tuple[bool, str]:
@@ -362,7 +364,6 @@ def create_handler(expected_token: str, require_auth: bool = True, term_dir: Pat
                     "hermesOnline": _probe_http(f"http://127.0.0.1:{DEFAULT_HERMES_PORT}/health", 0.5),
                     "hermesUrl": HERMES_URL,
                     "llamaServerOnline": _probe_http(f"http://127.0.0.1:{DEFAULT_INTERNAL_LLAMA_PORT}/health", 0.5),
-                    "llamaServerUrl": INTERNAL_LLAMA_URL,
                     "brokerOnline": _probe_http(f"{BROKER_URL}/health", 0.5),
                     "brokerUrl": BROKER_URL,
                     "sessionsCount": len(sessions),
