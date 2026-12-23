@@ -15,12 +15,13 @@ import urllib.request
 from pathlib import Path
 
 from . import DEFAULT_BRIDGE_PORT, DEFAULT_HERMES_PORT, DEFAULT_TMUX_SOCKET, PROTOCOL_VERSION
-from .bridge import RUN_DIR, TOKEN_FILE, _allow_external_apps_enabled, _probe_http, ensure_token, list_tmux_sessions
+from .bridge import BROKER_URL, RUN_DIR, TOKEN_FILE, _allow_external_apps_enabled, _probe_http, ensure_token, list_tmux_sessions
 from .catalog import CORPSE_DIR, HOME, discover_clis, discover_models, resolve_bin
 
 BRIDGE_PID_FILE = RUN_DIR / "runtime_bridge.pid"
 BRIDGE_LOG_FILE = CORPSE_DIR / "logs" / "runtime_bridge.log"
 HERMES_ENV_FILE = HOME / ".hermes" / ".env"
+BROKER_TOKEN_FILE = CORPSE_DIR / "broker.token"
 
 
 def _read_hermes_key() -> str:
@@ -30,6 +31,16 @@ def _read_hermes_key() -> str:
         if ln.startswith("API_SERVER_KEY="):
             return ln.split("=", 1)[1].strip()
     return ""
+
+
+def _read_broker_token() -> str:
+    if not BROKER_TOKEN_FILE.is_file():
+        return ""
+    try:
+        tok = BROKER_TOKEN_FILE.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return ""
+    return tok if len(tok) >= 16 else ""
 
 
 def _bridge_up(port: int = DEFAULT_BRIDGE_PORT) -> bool:
@@ -111,16 +122,50 @@ def cmd_doctor() -> int:
     return 1 if failed else 0
 
 
+def build_pair_uri(
+    bridge_token: str | None = None,
+    hermes_key: str | None = None,
+    broker_url: str | None = None,
+    broker_token: str | None = None,
+) -> tuple[str, dict[str, bool]]:
+    """Constructs corpse://pair deep link matching TermuxBridgeClient.parsePairingDeepLink()."""
+    b_tok = ensure_token() if bridge_token is None else bridge_token.strip()
+    h_key = _read_hermes_key() if hermes_key is None else hermes_key.strip()
+    brk_url = (os.environ.get("CORPSE_BROKER_URL") or BROKER_URL).strip() if broker_url is None else broker_url.strip()
+    brk_tok = _read_broker_token() if broker_token is None else broker_token.strip()
+
+    params: dict[str, str] = {
+        "bridge_token": b_tok,
+        "protocol": str(PROTOCOL_VERSION),
+    }
+    if h_key:
+        params["hermes_key"] = h_key
+    if brk_url:
+        params["broker_url"] = brk_url
+    if len(brk_tok) >= 16:
+        params["broker_token"] = brk_tok
+
+    uri = "corpse://pair?" + urllib.parse.urlencode(params)
+    flags = {
+        "bridge_token": len(b_tok) >= 16,
+        "hermes_key": bool(h_key),
+        "broker_url": bool(brk_url),
+        "broker_token": len(brk_tok) >= 16,
+    }
+    return uri, flags
+
+
 def cmd_pair(args: argparse.Namespace) -> int:
     """Sends a one-time corpse://pair deep link to Noumenous-CORPSE without printing secret values."""
-    bridge_token = ensure_token()
-    hermes_key = _read_hermes_key()
-    params = {"bridge_token": bridge_token, "protocol": str(PROTOCOL_VERSION)}
-    if hermes_key:
-        params["hermes_key"] = hermes_key
-    uri = "corpse://pair?" + urllib.parse.urlencode(params)
+    uri, flags = build_pair_uri()
     if args.dry_run:
-        print(f"[corpse-runtime] pair URI ready (bridge_token=set, hermes_key={'set' if hermes_key else 'missing'})")
+        print(
+            "[corpse-runtime] pair URI ready "
+            f"(bridge_token={'set' if flags['bridge_token'] else 'missing'}, "
+            f"hermes_key={'set' if flags['hermes_key'] else 'missing'}, "
+            f"broker_url={'set' if flags['broker_url'] else 'missing'}, "
+            f"broker_token={'set' if flags['broker_token'] else 'missing'})"
+        )
         return 0
     am = resolve_bin("am") or "/system/bin/am"
     if Path(am).exists():

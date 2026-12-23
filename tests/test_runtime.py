@@ -29,7 +29,7 @@ from corpse_runtime.broker_proxy import (
     sign_broker_headers,
 )
 from corpse_runtime.catalog import discover_clis
-from corpse_runtime.ctl import cmd_restore
+from corpse_runtime.ctl import build_pair_uri, cmd_pair, cmd_restore
 from corpse_runtime.ws_pty import (
     OP_BIN,
     OP_CLOSE,
@@ -371,6 +371,49 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(obj["ok"])
         self.assertEqual(obj["status"], "sleeping")
         m_sleep.assert_called_once_with("zfold5")
+
+    def test_pair_uri_roundtrip_embeds_broker_credentials_and_redacts_dry_run(self) -> None:
+        import argparse
+        import urllib.parse
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hermes_env = root / ".hermes.env"
+            broker_tok_file = root / "broker.token"
+            fake_bridge_tok = "b" * 32
+            fake_hermes_key = "hkey_" + "c" * 24
+            fake_broker_tok = "d" * 32
+            hermes_env.write_text(f"API_SERVER_KEY={fake_hermes_key}\n", encoding="utf-8")
+            broker_tok_file.write_text(f"{fake_broker_tok}\n", encoding="utf-8")
+
+            with (
+                mock.patch("corpse_runtime.ctl.ensure_token", return_value=fake_bridge_tok),
+                mock.patch("corpse_runtime.ctl.HERMES_ENV_FILE", hermes_env),
+                mock.patch("corpse_runtime.ctl.BROKER_TOKEN_FILE", broker_tok_file),
+            ):
+                uri, flags = build_pair_uri()
+                parsed = urllib.parse.urlparse(uri)
+                qs = dict(urllib.parse.parse_qsl(parsed.query))
+                self.assertEqual(parsed.scheme, "corpse")
+                self.assertEqual(parsed.netloc, "pair")
+                self.assertEqual(qs["bridge_token"], fake_bridge_tok)
+                self.assertEqual(qs["protocol"], str(PROTOCOL_VERSION))
+                self.assertEqual(qs["hermes_key"], fake_hermes_key)
+                self.assertEqual(qs["broker_url"], BROKER_URL)
+                self.assertEqual(qs["broker_token"], fake_broker_tok)
+                self.assertTrue(all(flags.values()))
+
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cmd_pair(argparse.Namespace(dry_run=True))
+                out = buf.getvalue()
+                self.assertEqual(rc, 0)
+                self.assertIn("broker_url=set", out)
+                self.assertIn("broker_token=set", out)
+                self.assertNotIn(fake_bridge_tok, out)
+                self.assertNotIn(fake_hermes_key, out)
+                self.assertNotIn(fake_broker_tok, out)
 
     def test_broker_proxy_hmac_signing_and_hermes_enforcement(self) -> None:
         self.assertEqual(enforce_hermes_only_url("http://127.0.0.1:8080/v1"), HERMES_URL)
