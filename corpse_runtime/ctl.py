@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import signal
@@ -16,7 +17,7 @@ from pathlib import Path
 
 from . import DEFAULT_BRIDGE_PORT, DEFAULT_HERMES_PORT, DEFAULT_TMUX_SOCKET, PROTOCOL_VERSION
 from .bridge import BROKER_URL, RUN_DIR, TOKEN_FILE, _allow_external_apps_enabled, _probe_http, ensure_token, list_tmux_sessions
-from .catalog import CORPSE_DIR, HOME, discover_clis, discover_models, resolve_bin
+from .catalog import CORPSE_DIR, HOME, diagnose_cli_failure, discover_clis, discover_models, resolve_bin
 
 BRIDGE_PID_FILE = RUN_DIR / "runtime_bridge.pid"
 BRIDGE_LOG_FILE = CORPSE_DIR / "logs" / "runtime_bridge.log"
@@ -66,10 +67,13 @@ def cmd_start(args: argparse.Namespace) -> int:
                 print(f"[corpse-runtime] bridge ready at http://127.0.0.1:{args.port} (protocol={PROTOCOL_VERSION})")
                 return 0
             if proc.poll() is not None:
+                diag = diagnose_cli_failure("corpse-runtime", int(proc.returncode or 1), f"bridge exited ({proc.returncode})")
                 print(f"[corpse-runtime] bridge exited ({proc.returncode}); check {BRIDGE_LOG_FILE}", file=sys.stderr)
+                print(f"[corpse-runtime] hint ({diag['matchedRule']}): {diag['hint']}", file=sys.stderr)
                 return 1
             time.sleep(0.15)
         print("[corpse-runtime] timed out waiting for bridge", file=sys.stderr)
+        print(f"[corpse-runtime] hint: {diagnose_cli_failure('corpse-runtime', 124, 'timed out')['hint']}", file=sys.stderr)
         return 1
     os.execvpe(sys.executable, cmd, env)
     return 0
@@ -223,6 +227,24 @@ def cmd_status() -> int:
     return 0
 
 
+def cmd_diagnose(args: argparse.Namespace) -> int:
+    """Read-only deterministic error diagnosis & fix-suggestion output (zero secret echo)."""
+    diag = diagnose_cli_failure(
+        args.command,
+        args.exit_code,
+        stderr_tail=args.stderr,
+        stdout_tail=args.stdout,
+    )
+    if args.json:
+        print(json.dumps(diag, indent=2))
+    else:
+        tag = "OK" if diag["ok"] else str(diag["matchedRule"])
+        print(f"[diagnose:{tag}] cmd={diag['command']} rc={diag['exitCode']} cause={diag['cause']}")
+        if diag["hint"]:
+            print(f"  hint: {diag['hint']}")
+    return 0 if diag["ok"] else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="corpse-runtime", description="CORPSE Termux companion runtime")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -238,6 +260,12 @@ def main() -> int:
     p_bk.add_argument("path")
     p_rs = sub.add_parser("restore", help="Safely restore backup archive into $HOME")
     p_rs.add_argument("path")
+    p_diag = sub.add_parser("diagnose", help="Emit deterministic remediation hints for a failed CLI exit (read-only)")
+    p_diag.add_argument("--cmd", dest="command", required=True, help="CLI binary name")
+    p_diag.add_argument("--exit-code", type=int, required=True, help="Observed exit code")
+    p_diag.add_argument("--stderr", default="", help="Optional stderr excerpt (redacted)")
+    p_diag.add_argument("--stdout", default="", help="Optional stdout excerpt (redacted)")
+    p_diag.add_argument("--json", action="store_true")
     args = parser.parse_args()
     if args.cmd == "start":
         return cmd_start(args)
@@ -253,6 +281,8 @@ def main() -> int:
         return cmd_backup(args.path)
     if args.cmd == "restore":
         return cmd_restore(args.path)
+    if args.cmd == "diagnose":
+        return cmd_diagnose(args)
     return 0
 
 

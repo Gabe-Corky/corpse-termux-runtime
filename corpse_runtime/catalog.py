@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -206,3 +207,185 @@ def discover_models(dirs: list[Path] | None = None) -> list[dict[str, Any]]:
             })
     found.sort(key=lambda m: (not m["recommended"], m["name"].lower()))
     return found
+
+
+_SECRET_HINT_RE = re.compile(
+    r"(?:bearer\s+\S+|(?:token|api[_-]?key|secret|password|pat)\s*[:=]\s*\S+|gh[pousr]_[A-Za-z0-9_]+|AIza[0-9A-Za-z\-_]+)",
+    re.IGNORECASE,
+)
+
+# Ordered deterministic remediation rules for failed CLI exits (zero execution, zero secret echo).
+CLI_REMEDIATION_RULES: list[dict[str, Any]] = [
+    {
+        "id": "stop_sentinel",
+        "exit_codes": [],
+        "pattern": r"stop_sentinel_present|/stop\b|approval_gate|blocked_approval",
+        "cause": "P1.07 human-approval interlock or STOP sentinel blocked execution.",
+        "hint": "Inspect ~/.cache/corpse/jobs/**/STOP and obtain an explicit human approval token before retrying (never auto-clear STOP).",
+        "severity": "blocked_policy",
+    },
+    {
+        "id": "missing_binary",
+        "exit_codes": [127],
+        "pattern": r"command not found|not found on path|no such file or directory.*(?:bin/|not found)",
+        "cause": "Executable is missing or not on PATH.",
+        "hint": "Check `corpse-runtime doctor` and ensure ~/.corpse/bin, ~/.local/bin, and $PREFIX/bin are on PATH.",
+        "severity": "recoverable",
+    },
+    {
+        "id": "permission_denied",
+        "exit_codes": [126],
+        "pattern": r"permission denied|eacces|operation not permitted",
+        "cause": "Missing execute/read permission or restricted Android/OS path.",
+        "hint": "Check `ls -la` permissions (chmod +x for scripts, 0600 for token files); never bypass OS sandboxes.",
+        "severity": "recoverable",
+    },
+    {
+        "id": "oom_lmkd",
+        "exit_codes": [137],
+        "pattern": r"out of memory|low_memory|lmkd|cannot allocate memory|blocked_low_ram|blocked_unknown_ram",
+        "cause": "Host RAM exhausted or Android lmkd killed the child process.",
+        "hint": "Check `corpse-utcp check-ram --min-mib 4500`; stop idle workers or offload heavy builds/inference to PC/CI.",
+        "severity": "resource",
+    },
+    {
+        "id": "arch_mismatch",
+        "exit_codes": [],
+        "pattern": r"exec format error|wrong host arch|skipped_wrong_host_arch|cannot execute binary file",
+        "cause": "Binary architecture does not match host CPU (e.g., x86_64 NDK tool on aarch64).",
+        "hint": "Run on a matching x86_64/WSL2/CI host or cross-compile with target-matched toolchain.",
+        "severity": "environment",
+    },
+    {
+        "id": "elf_16kb_align",
+        "exit_codes": [],
+        "pattern": r"pt_load|16\s*kb|max-page-size|0x1000\b.*align",
+        "cause": "ELF64 PT_LOAD segment is not 16 KB (0x4000) page-aligned.",
+        "hint": "Relink with `-Wl,-z,max-page-size=16384` and re-check with `readelf -lW`.",
+        "severity": "build",
+    },
+    {
+        "id": "port_in_use",
+        "exit_codes": [],
+        "pattern": r"address already in use|eaddrinuse|only one usage of each socket",
+        "cause": "Target TCP/UDP loopback port is already bound by an active daemon.",
+        "hint": "Inspect the owning PID before starting a duplicate (`ss -ltnp` / `corpse-ensure-servers`); do not kill unrelated services.",
+        "severity": "recoverable",
+    },
+    {
+        "id": "auth_rejected",
+        "exit_codes": [],
+        "pattern": r"\b401\b|\b403\b|unauthorized|invalid hmac|bad credentials|forbidden",
+        "cause": "Authentication token/HMAC header missing, expired, or mismatched.",
+        "hint": "Verify token file exists with chmod 0600 and serverd_v2 HMAC clock skew is within +-300s (never print token values).",
+        "severity": "auth",
+    },
+    {
+        "id": "rate_limited",
+        "exit_codes": [],
+        "pattern": r"\b429\b|rate[_ ]?limit|quota exceeded|too many requests",
+        "cause": "Upstream API or broker backpressure rate limit reached.",
+        "hint": "Back off with jitter and retry later; check broker sse_dropped_events and queue depth.",
+        "severity": "transient",
+    },
+    {
+        "id": "service_unreachable",
+        "exit_codes": [],
+        "pattern": r"connection refused|urlerror|econnrefused|unreachable|timed out|timeout",
+        "cause": "Target local/VPIIN endpoint is offline or timed out.",
+        "hint": "Run `corpse-cluster-connect` and check `corpse-runtime status` (Hermes :8642 / broker :18085 / linkd :18086).",
+        "severity": "transient",
+    },
+    {
+        "id": "node_nvmrc_mismatch",
+        "exit_codes": [],
+        "pattern": r"\.nvmrc|requires the node\.js version|unsupported engine",
+        "cause": "Installed Node.js version does not match the project's pinned engine/.nvmrc.",
+        "hint": "Run with the pinned Node version (e.g., via nvm) or offload the build to a matching host/CI runner.",
+        "severity": "environment",
+    },
+    {
+        "id": "python_missing_module",
+        "exit_codes": [],
+        "pattern": r"modulenotfounderror|no module named",
+        "cause": "Required Python package or editable install is missing in the active interpreter.",
+        "hint": "Verify `which python3` and venv; keep `corpse-termux-runtime` stdlib-only (`pip install --no-deps --no-build-isolation -e .`).",
+        "severity": "environment",
+    },
+    {
+        "id": "git_conflict_or_diverged",
+        "exit_codes": [],
+        "pattern": r"not possible to fast-forward|merge conflict|non-fast-forward|rejected.*fetch first",
+        "cause": "Local git branch has diverged or contains merge conflicts.",
+        "hint": "Run `git status` and `git fetch` to inspect divergence before merging; never force-push or discard user edits.",
+        "severity": "recoverable",
+    },
+]
+
+
+def _redact_diagnostic(text: str, limit: int = 240) -> str:
+    return _SECRET_HINT_RE.sub("[REDACTED]", (text or "").strip())[-limit:]
+
+
+def diagnose_cli_failure(
+    command: str,
+    returncode: int,
+    stderr_tail: str = "",
+    stdout_tail: str = "",
+    *,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Deterministic, zero-execution CLI failure diagnosis with secret-redacted context."""
+    cmd_name = (command or "").strip().split()[0] if (command or "").strip() else ""
+    safe_err = _redact_diagnostic(stderr_tail)
+    safe_out = _redact_diagnostic(stdout_tail)
+    combined = f"{safe_err}\n{safe_out}".lower()
+    rc = int(returncode)
+    resolved = resolve_bin(cmd_name, env) if cmd_name and "/" not in cmd_name and ".." not in cmd_name else None
+
+    if rc == 0:
+        return {
+            "ok": True,
+            "command": cmd_name,
+            "resolvedPath": resolved,
+            "exitCode": 0,
+            "matchedRule": None,
+            "severity": "ok",
+            "cause": "Command exited successfully.",
+            "hint": "",
+            "stderrExcerpt": safe_err,
+        }
+
+    matched: dict[str, Any] | None = None
+    for rule in CLI_REMEDIATION_RULES:
+        if rc in rule["exit_codes"] or (rule["pattern"] and re.search(rule["pattern"], combined, re.IGNORECASE)):
+            matched = rule
+            break
+
+    if matched is None:
+        if cmd_name and "/" not in cmd_name and ".." not in cmd_name and resolved is None:
+            matched = CLI_REMEDIATION_RULES[1]  # missing_binary fallback
+        else:
+            return {
+                "ok": False,
+                "command": cmd_name,
+                "resolvedPath": resolved,
+                "exitCode": rc,
+                "matchedRule": "unclassified_failure",
+                "severity": "unknown",
+                "cause": f"Command exited with code {rc} without a known remediation signature.",
+                "hint": "Inspect redacted stderr, check `corpse-runtime doctor`, and verify repo/service health.",
+                "stderrExcerpt": safe_err,
+            }
+
+    return {
+        "ok": False,
+        "command": cmd_name,
+        "resolvedPath": resolved,
+        "exitCode": rc,
+        "matchedRule": matched["id"],
+        "severity": matched["severity"],
+        "cause": matched["cause"],
+        "hint": matched["hint"],
+        "stderrExcerpt": safe_err,
+    }
