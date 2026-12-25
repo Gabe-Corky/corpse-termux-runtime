@@ -128,6 +128,57 @@ class DiagnoseTests(unittest.TestCase):
         obj = json.loads(buf.getvalue())
         self.assertEqual(obj["matchedRule"], "node_nvmrc_mismatch")
 
+    def test_redact_left_edge_and_windows_diagnose_import(self) -> None:
+        import importlib
+        import sys
+        from corpse_runtime.catalog import _redact_diagnostic
+
+        # Unrelated short bracket prefix must NOT be stripped at the left edge.
+        msg = "x" * 10 + "foo]bar" + ("y" * 233)
+        self.assertEqual(_redact_diagnostic(msg, limit=240), "foo]bar" + ("y" * 233))
+        # Bisected [REDACTED] suffix IS trimmed cleanly.
+        sec = "prefix " + ("z" * 20) + " token=" + "a" * 40 + " " + ("q" * 234)
+        exc = _redact_diagnostic(sec, limit=240)
+        self.assertFalse(exc.startswith("REDACTED]"))
+        self.assertFalse(exc.startswith("EDACTED]"))
+        self.assertFalse(exc.startswith("]"))
+
+        # Simulate Windows lacking POSIX `fcntl` and verify ctl imports + diagnoses cleanly.
+        import corpse_runtime as pkg
+        missing = object()
+        saved_mods = {
+            k: sys.modules.get(k)
+            for k in ("corpse_runtime.ctl", "corpse_runtime.bridge", "corpse_runtime.ws_pty")
+        }
+        saved_attrs = {
+            attr: getattr(pkg, attr, missing)
+            for attr in ("ctl", "bridge", "ws_pty")
+        }
+        try:
+            with mock.patch.dict(sys.modules, {"fcntl": None}):
+                for k in saved_mods:
+                    sys.modules.pop(k, None)
+                win_ctl = importlib.import_module("corpse_runtime.ctl")
+                buf = io.StringIO()
+                with (
+                    mock.patch("sys.argv", ["corpse-runtime", "diagnose", "--cmd", "npm", "--exit-code", "1", "--stderr", "pinned in .nvmrc", "--json"]),
+                    redirect_stdout(buf),
+                ):
+                    self.assertEqual(win_ctl.main(), 1)
+                self.assertEqual(json.loads(buf.getvalue())["matchedRule"], "node_nvmrc_mismatch")
+        finally:
+            for k, mod in saved_mods.items():
+                if mod is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = mod
+            for attr, val in saved_attrs.items():
+                if val is missing:
+                    if hasattr(pkg, attr):
+                        delattr(pkg, attr)
+                else:
+                    setattr(pkg, attr, val)
+
 
 if __name__ == "__main__":
     unittest.main()

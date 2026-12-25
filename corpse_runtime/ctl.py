@@ -16,8 +16,39 @@ import urllib.request
 from pathlib import Path
 
 from . import DEFAULT_BRIDGE_PORT, DEFAULT_HERMES_PORT, DEFAULT_TMUX_SOCKET, PROTOCOL_VERSION
-from .bridge import BROKER_URL, RUN_DIR, TOKEN_FILE, _allow_external_apps_enabled, _probe_http, ensure_token, list_tmux_sessions
 from .catalog import CORPSE_DIR, HOME, diagnose_cli_failure, discover_clis, discover_models, resolve_bin
+
+# Lazy POSIX-only bridge import so read-only `corpse-runtime diagnose` runs on native Windows.
+try:
+    from .bridge import (
+        BROKER_URL,
+        RUN_DIR,
+        TOKEN_FILE,
+        _allow_external_apps_enabled,
+        _probe_http,
+        ensure_token,
+        list_tmux_sessions,
+    )
+    _BRIDGE_IMPORT_ERROR: BaseException | None = None
+except ModuleNotFoundError as exc:
+    if exc.name not in ("fcntl", "termios", "pty"):
+        raise
+    _BRIDGE_IMPORT_ERROR = exc
+    BROKER_URL = "http://127.0.0.1:18085"
+    RUN_DIR = CORPSE_DIR / "run"
+    TOKEN_FILE = RUN_DIR / "bridge.token"
+
+    def _allow_external_apps_enabled() -> bool:
+        return False
+
+    def _probe_http(url: str, timeout: float = 0.8) -> bool:
+        return False
+
+    def ensure_token() -> str:
+        raise RuntimeError(f"bridge unavailable on this platform: {_BRIDGE_IMPORT_ERROR}")
+
+    def list_tmux_sessions() -> list[dict[str, str]]:
+        return []
 
 BRIDGE_PID_FILE = RUN_DIR / "runtime_bridge.pid"
 BRIDGE_LOG_FILE = CORPSE_DIR / "logs" / "runtime_bridge.log"
@@ -230,6 +261,11 @@ def cmd_restore(in_path: str) -> int:
 
 
 def cmd_status() -> int:
+    if _BRIDGE_IMPORT_ERROR is not None:
+        print(f"bridge: unavailable on this platform ({_BRIDGE_IMPORT_ERROR})")
+        print(f"hermes: unchecked (bridge unavailable)")
+        print(f"tmux:   unavailable")
+        return 0
     up = _bridge_up()
     sessions = list_tmux_sessions()
     print(f"bridge: {'online' if up else 'offline'} (http://127.0.0.1:{DEFAULT_BRIDGE_PORT}, protocol={PROTOCOL_VERSION})")

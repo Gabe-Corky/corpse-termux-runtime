@@ -356,6 +356,9 @@ def _bound_scan_text(text: str) -> str:
     return text[:half] + "\n...\n" + text[-half:]
 
 
+_REDACT_MARKERS = ("[REDACTED_PEM]", "[REDACTED]")
+
+
 def _redact_diagnostic(text: str, limit: int | None = 240) -> str:
     bounded = _bound_scan_text((text or "").strip())
     red = _PEM_BLOCK_RE.sub("[REDACTED_PEM]", bounded)
@@ -372,10 +375,18 @@ def _redact_diagnostic(text: str, limit: int | None = 240) -> str:
     if len(red) <= limit:
         return red
     tail = red[-limit:]
-    # Avoid bisecting a [REDACTED] token at the left edge.
-    idx = tail.find("]")
-    if 0 <= idx < 13 and "[REDACTED" not in tail[: idx + 1]:
-        tail = tail[idx + 1 :]
+    cut = len(red) - limit
+    # Advance past a redaction marker only when the truncation boundary truly bisects it.
+    for marker in _REDACT_MARKERS:
+        mlen = len(marker)
+        search_from = max(0, cut - mlen + 1)
+        while True:
+            pos = red.find(marker, search_from, min(len(red), cut + mlen - 1))
+            if pos == -1:
+                break
+            if pos < cut < pos + mlen:
+                return red[pos + mlen :]
+            search_from = pos + 1
     return tail
 
 
