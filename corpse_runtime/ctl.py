@@ -240,7 +240,11 @@ def cmd_status() -> int:
 
 def cmd_diagnose(args: argparse.Namespace) -> int:
     """Read-only deterministic error diagnosis & fix-suggestion output (zero secret echo)."""
-    stderr_text = sys.stdin.read(32768) if args.stderr_stdin else args.stderr
+    if args.stderr_stdin:
+        raw_in = sys.stdin.read(131072)
+        stderr_text = (raw_in[:8192] + "\n...\n" + raw_in[-8192:]) if len(raw_in) > 16384 else raw_in
+    else:
+        stderr_text = args.stderr
     diag = diagnose_cli_failure(
         args.command,
         args.exit_code,

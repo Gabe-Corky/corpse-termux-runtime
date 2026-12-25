@@ -217,15 +217,15 @@ _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
     re.IGNORECASE,
 )
-_URL_USERINFO_RE = re.compile(r"(https?://)[^/@\s]+@", re.IGNORECASE)
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+\-.]*://)[^\s/]+@", re.IGNORECASE)
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)(\bauthorization\s*[:=]\s*(?:bearer|basic|token|digest|hmac(?:-sha256)?)\s+)[^\r\n,;]+"
+    r"(?i)(\bauthorization\s*[:=]\s*(?:bearer|basic|token|digest|apikey|hmac(?:-sha256)?)\s+)[^\r\n,;]+"
 )
 _CORPSE_HDR_RE = re.compile(
     r"(?i)(\bx-(?:corpse-sig(?:nature)?|api-key)\s*[:=]\s*)[^\s,;]+"
 )
 _KV_SECRET_RE = re.compile(
-    r'(?i)(["\']?\b(?:token|api[_-]?key|access[_-]?token|secret|password|sig(?:nature)?|pat)["\']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s,;}]+)'
+    r'(?i)(["\']?(?:(?<![A-Za-z0-9])(?:token|api[_-]?key|access[_-]?token|secret|password|sig(?:nature)?)|\bpat)["\']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s,;}]+)'
 )
 _TOKEN_PREFIX_RE = re.compile(
     r"(?:\bgithub_pat_[A-Za-z0-9_]+|\bgh[pousr]_[A-Za-z0-9_]+|\bsk-(?:proj-)?[A-Za-z0-9_\-]{12,}|\bAIza[0-9A-Za-z\-_]+|\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}(?:\.[A-Za-z0-9_\-]*)?|(?<![a-fA-F0-9])[a-fA-F0-9]{40,}(?![a-fA-F0-9]))"

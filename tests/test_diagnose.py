@@ -54,9 +54,20 @@ class DiagnoseTests(unittest.TestCase):
             ("json_kv", '{"token": "supersecret999"}'),
             ("quoted_space", 'token="abc def" failed'),
             ("pem", "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADAN\n-----END PRIVATE KEY-----"),
+            ("client_secret", "client_secret=cs_val_999"),
+            ("refresh_token", "refresh_token=rt_val_999"),
+            ("auth_token", "auth_token=at_val_999"),
+            ("db_password", "db_password=pgpass_999"),
+            ("api_secret", "api_secret=apisec_999"),
+            ("hmac_sig", "hmac_sig=sig_val_999"),
+            ("pg_url", "postgres://bob:pg@ssword@db.local:5432/app"),
+            ("apikey_hdr", "Authorization: ApiKey ak_secret_999"),
         ):
             res = diagnose_cli_failure("curl", 1, stderr_tail=sample)
-            for secret in (fake_pat, fake_gh_pat, fake_hex, "dXNlcjpzZWNyZXQ=", "s3cr3tPass", "supersecret999", "def\"", "MIIBVQIBADAN"):
+            for secret in (
+                fake_pat, fake_gh_pat, fake_hex, "dXNlcjpzZWNyZXQ=", "s3cr3tPass", "supersecret999", "def\"", "MIIBVQIBADAN",
+                "cs_val_999", "rt_val_999", "at_val_999", "pgpass_999", "apisec_999", "sig_val_999", "pg@ssword", "ak_secret_999",
+            ):
                 self.assertNotIn(secret, res["stderrExcerpt"], f"{label} leaked {secret}: {res}")
 
         # Word-boundary prevents over-redacting compat=true; command field redacted too.
