@@ -67,13 +67,24 @@ def cmd_start(args: argparse.Namespace) -> int:
                 print(f"[corpse-runtime] bridge ready at http://127.0.0.1:{args.port} (protocol={PROTOCOL_VERSION})")
                 return 0
             if proc.poll() is not None:
-                diag = diagnose_cli_failure("corpse-runtime", int(proc.returncode or 1), f"bridge exited ({proc.returncode})")
+                log_tail = ""
+                try:
+                    if BRIDGE_LOG_FILE.is_file():
+                        with open(BRIDGE_LOG_FILE, "rb") as rf:
+                            rf.seek(0, os.SEEK_END)
+                            sz = rf.tell()
+                            rf.seek(max(0, sz - 4096))
+                            log_tail = rf.read(4096).decode("utf-8", errors="replace")
+                except OSError:
+                    log_tail = ""
+                diag = diagnose_cli_failure("corpse-runtime", int(proc.returncode or 1), log_tail or f"bridge exited ({proc.returncode})")
                 print(f"[corpse-runtime] bridge exited ({proc.returncode}); check {BRIDGE_LOG_FILE}", file=sys.stderr)
                 print(f"[corpse-runtime] hint ({diag['matchedRule']}): {diag['hint']}", file=sys.stderr)
                 return 1
             time.sleep(0.15)
+        diag_t = diagnose_cli_failure("corpse-runtime", 124, "timed out")
         print("[corpse-runtime] timed out waiting for bridge", file=sys.stderr)
-        print(f"[corpse-runtime] hint: {diagnose_cli_failure('corpse-runtime', 124, 'timed out')['hint']}", file=sys.stderr)
+        print(f"[corpse-runtime] hint ({diag_t['matchedRule']}): {diag_t['hint']}", file=sys.stderr)
         return 1
     os.execvpe(sys.executable, cmd, env)
     return 0
@@ -229,14 +240,15 @@ def cmd_status() -> int:
 
 def cmd_diagnose(args: argparse.Namespace) -> int:
     """Read-only deterministic error diagnosis & fix-suggestion output (zero secret echo)."""
+    stderr_text = sys.stdin.read(32768) if args.stderr_stdin else args.stderr
     diag = diagnose_cli_failure(
         args.command,
         args.exit_code,
-        stderr_tail=args.stderr,
+        stderr_tail=stderr_text,
         stdout_tail=args.stdout,
     )
     if args.json:
-        print(json.dumps(diag, indent=2))
+        print(json.dumps(diag, indent=2, sort_keys=True))
     else:
         tag = "OK" if diag["ok"] else str(diag["matchedRule"])
         print(f"[diagnose:{tag}] cmd={diag['command']} rc={diag['exitCode']} cause={diag['cause']}")
@@ -264,6 +276,7 @@ def main() -> int:
     p_diag.add_argument("--cmd", dest="command", required=True, help="CLI binary name")
     p_diag.add_argument("--exit-code", type=int, required=True, help="Observed exit code")
     p_diag.add_argument("--stderr", default="", help="Optional stderr excerpt (redacted)")
+    p_diag.add_argument("--stderr-stdin", action="store_true", help="Read stderr excerpt from stdin (avoids secrets on argv)")
     p_diag.add_argument("--stdout", default="", help="Optional stdout excerpt (redacted)")
     p_diag.add_argument("--json", action="store_true")
     args = parser.parse_args()

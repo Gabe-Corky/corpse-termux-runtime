@@ -43,17 +43,61 @@ class DiagnoseTests(unittest.TestCase):
 
     def test_secret_redaction_and_unclassified_fallback(self) -> None:
         fake_pat = "ghp_1234567890abcdefghijklmnop"
-        res = diagnose_cli_failure("curl", 1, stderr_tail=f"token={fake_pat} mysterious failure")
-        self.assertNotIn(fake_pat, res["stderrExcerpt"])
-        self.assertIn("[REDACTED]", res["stderrExcerpt"])
-        self.assertEqual(res["matchedRule"], "unclassified_failure")
+        fake_gh_pat = "github_pat_ABCDEF1234567890"
+        fake_hex = "a" * 64
+        for label, sample in (
+            ("ghp", f"token={fake_pat} mysterious failure"),
+            ("gh_pat", f"bad header {fake_gh_pat}"),
+            ("basic_auth", "Authorization: Basic dXNlcjpzZWNyZXQ="),
+            ("hdr_sig", f"X-Corpse-Sig: {fake_hex}"),
+            ("userinfo", "https://alice:s3cr3tPass@example.com/api"),
+            ("json_kv", '{"token": "supersecret999"}'),
+            ("quoted_space", 'token="abc def" failed'),
+            ("pem", "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADAN\n-----END PRIVATE KEY-----"),
+        ):
+            res = diagnose_cli_failure("curl", 1, stderr_tail=sample)
+            for secret in (fake_pat, fake_gh_pat, fake_hex, "dXNlcjpzZWNyZXQ=", "s3cr3tPass", "supersecret999", "def\"", "MIIBVQIBADAN"):
+                self.assertNotIn(secret, res["stderrExcerpt"], f"{label} leaked {secret}: {res}")
 
-        auth_red = diagnose_cli_failure("curl", 1, stderr_tail=f"401 token={fake_pat}")
+        # Word-boundary prevents over-redacting compat=true; command field redacted too.
+        compat = diagnose_cli_failure("TOKEN=xyz123", 1, stderr_tail="compat=true")
+        self.assertIn("compat=true", compat["stderrExcerpt"])
+        self.assertNotIn("xyz123", compat["command"])
+
+        auth_red = diagnose_cli_failure("curl", 1, stderr_tail=f"HTTP 401 token={fake_pat}")
         self.assertNotIn(fake_pat, auth_red["stderrExcerpt"])
         self.assertEqual(auth_red["matchedRule"], "auth_rejected")
 
-        unk = diagnose_cli_failure("python3", 42, stderr_tail="weird exit")
+        unk = diagnose_cli_failure("my_nonexistent_helper_xyz", 42, stderr_tail="weird exit")
         self.assertEqual(unk["matchedRule"], "unclassified_failure")
+
+    def test_rule_ordering_truncation_types_and_resolve_bin_env(self) -> None:
+        from corpse_runtime.catalog import resolve_bin
+
+        # Exit code priority + tightened regexes
+        self.assertEqual(diagnose_cli_failure("curl", 1, "Failed to connect to 127.0.0.1:8080/stop: Connection refused")["matchedRule"], "service_unreachable")
+        self.assertEqual(diagnose_cli_failure("sh", 126, "/data/tmp/stop: Permission denied")["matchedRule"], "permission_denied")
+        self.assertEqual(diagnose_cli_failure("curl", 1, "upload 16 KB failed: connection refused")["matchedRule"], "service_unreachable")
+        self.assertEqual(diagnose_cli_failure("tool", 1, "line 401: timed out waiting for peer")["matchedRule"], "service_unreachable")
+        self.assertEqual(diagnose_cli_failure("tool", 1, "429 ms timeout expired")["matchedRule"], "service_unreachable")
+        self.assertEqual(diagnose_cli_failure("git", 1, "CONFLICT (content): Merge conflict in .nvmrc")["matchedRule"], "git_conflict_or_diverged")
+        self.assertEqual(diagnose_cli_failure("curl", 1, "HTTP 403 Forbidden: permission denied")["matchedRule"], "auth_rejected")
+        self.assertEqual(diagnose_cli_failure("app", 1, "No such file or directory: /data/cabin/log")["matchedRule"], "unclassified_failure")
+        self.assertEqual(diagnose_cli_failure("corpse-runtime", 124, "")["matchedRule"], "service_unreachable")
+        self.assertEqual(diagnose_cli_failure("cli", 1, "unrecognized arguments: --timeout")["matchedRule"], "unclassified_failure")
+
+        # Match before 240-char excerpting
+        long_err = "ModuleNotFoundError: No module named 'foo'\n" + ("x" * 300)
+        self.assertEqual(diagnose_cli_failure("python3", 1, long_err)["matchedRule"], "python_missing_module")
+
+        # Invalid returncode / bytes / None
+        self.assertEqual(diagnose_cli_failure("python3", False)["matchedRule"], "invalid_input")
+        self.assertEqual(diagnose_cli_failure("python3", None)["matchedRule"], "invalid_input")
+        self.assertEqual(diagnose_cli_failure("python3", 1, b"Connection refused")["matchedRule"], "service_unreachable")
+
+        # Explicit empty env must not fall back to extra_path_dirs
+        self.assertIsNone(resolve_bin("python3", env={"PATH": ""}))
+        self.assertIsNone(resolve_bin("python3", env={}))
 
     def test_cli_diagnose_json_output_and_exit_code(self) -> None:
         buf = io.StringIO()
