@@ -217,7 +217,7 @@ _PEM_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
     re.IGNORECASE,
 )
-_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+\-.]*://)[^\s/]+@", re.IGNORECASE)
+_URL_USERINFO_RE = re.compile(r"(?<![A-Za-z0-9+\-.])([a-zA-Z][a-zA-Z0-9+\-.]{0,15}://)[^\s/]+@", re.IGNORECASE)
 _AUTH_HEADER_RE = re.compile(
     r"(?i)(\bauthorization\s*[:=]\s*(?:bearer|basic|token|digest|apikey|hmac(?:-sha256)?)\s+)[^\r\n,;]+"
 )

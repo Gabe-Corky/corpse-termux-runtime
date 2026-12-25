@@ -110,6 +110,13 @@ class DiagnoseTests(unittest.TestCase):
         self.assertIsNone(resolve_bin("python3", env={"PATH": ""}))
         self.assertIsNone(resolve_bin("python3", env={}))
 
+        # Bounded linear latency on long URL-like / scheme-less strings (anti-ReDoS)
+        import time
+        t0 = time.monotonic()
+        diagnose_cli_failure("curl", 1, "http://" + ("a" * 16384))
+        diagnose_cli_failure("curl", 1, "z" * 16384)
+        self.assertLess((time.monotonic() - t0) * 1000.0, 200.0)
+
     def test_cli_diagnose_json_output_and_exit_code(self) -> None:
         buf = io.StringIO()
         with (
